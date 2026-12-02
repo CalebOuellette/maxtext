@@ -14,6 +14,7 @@
 
 """Input pipeline"""
 import functools
+import os
 
 import jax
 from jax.sharding import PartitionSpec as P
@@ -23,6 +24,7 @@ from maxtext.input_pipeline.grain_data_processing import make_grain_train_iterat
 from maxtext.input_pipeline.grain_data_processing import make_grain_eval_iterator
 from maxtext.input_pipeline.hf_data_processing import make_hf_train_iterator
 from maxtext.input_pipeline.hf_data_processing import make_hf_eval_iterator
+from maxtext.input_pipeline import multihost_dataloading
 from maxtext.input_pipeline.olmo_grain_data_processing import make_olmo_grain_train_iterator
 from maxtext.input_pipeline.olmo_grain_data_processing import make_olmo_grain_eval_iterator
 from maxtext.input_pipeline.olmo_mm_data_processing import make_olmo_mm_train_iterator
@@ -51,6 +53,41 @@ def get_process_loading_real_data(
     if not indices[0].stop or start < batch_cutoff:
       process_loading_real_data.add(p.process_index)
   return sorted(process_loading_real_data)
+
+
+# Loaders that build only the rows the loss trains on when a loading host also owns rows past the cutoff.
+_LOADS_TRAINED_ROWS_ONLY = ("olmo_mm",)
+
+
+def check_real_rows_are_trained(config, mesh, process_indices, global_batch_size_to_load, rows_trained, what="train"):
+  """Refuse to start when the loader would build real rows that the loss then drops.
+
+  With per_device_batch_size < 1 every device loads a row and the loss keeps the first `rows_trained`. Every process
+  owning one of those rows loads real data, for all of its devices, so a host with devices on both sides of the
+  cutoff builds rows that are sliced off after its data stream has advanced: the stream is consumed faster than it
+  is trained on and part of it never reaches the loss (allenai/oe-planning#144: 128 built, 96 trained, for 14,106
+  steps). MAXTEXT_ALLOW_DROPPED_LOADER_ROWS=1 turns the error into a warning.
+  """
+  loaded = multihost_dataloading.real_rows_loaded(mesh, global_batch_size_to_load, process_indices)
+  handled = config.dataset_type in _LOADS_TRAINED_ROWS_ONLY
+  built = rows_trained if handled else loaded
+  if jax.process_index() == 0:
+    max_logging.log(
+        f"Data rows ({what}): {len(process_indices)} loading hosts own {loaded} of {global_batch_size_to_load} "
+        f"rows; real rows built {built}, trained {rows_trained}."
+    )
+  if built == rows_trained:
+    return
+  message = (
+      f"dataset_type={config.dataset_type} would build {built} real {what} rows a step and train on {rows_trained}: "
+      f"the {len(process_indices)} loading hosts own rows past the cutoff, and this loader fills them from the data "
+      "stream. Choose a mesh / per_device_batch_size where the loading hosts own only trained rows, or set "
+      "MAXTEXT_ALLOW_DROPPED_LOADER_ROWS=1 to run anyway."
+  )
+  if what != "train" or os.environ.get("MAXTEXT_ALLOW_DROPPED_LOADER_ROWS", "0") == "1":
+    max_logging.log(f"WARNING: {message}")
+    return
+  raise ValueError(message)
 
 
 def create_process_specific_iterator(
@@ -109,6 +146,9 @@ def create_data_iterator(config: pyconfig.HyperParameters, mesh):
       config.max_target_length,
       mesh,
   )
+  check_real_rows_are_trained(
+      config, mesh, process_indices_train, config.global_batch_size_to_load, config.global_batch_size_to_train_on
+  )
   output_train_iterator = create_process_specific_iterator(config, mesh, process_indices_train, train_iterator)
   if config.expansion_factor_real_data > 1:  # assert number of hosts loading real data
     assert len(process_indices_train) == jax.process_count() // config.expansion_factor_real_data
@@ -126,6 +166,14 @@ def create_data_iterator(config: pyconfig.HyperParameters, mesh):
 
     if config.expansion_factor_real_data > 1:
       assert len(process_indices_eval) == jax.process_count() // config.expansion_factor_real_data
+    check_real_rows_are_trained(
+        config,
+        mesh,
+        process_indices_eval,
+        config.global_batch_size_to_load_eval,
+        config.global_batch_size_to_eval_on,
+        what="eval",
+    )
     output_eval_iterator = create_process_specific_iterator(
         config, mesh, process_indices_eval, eval_iterator, is_training=False
     )

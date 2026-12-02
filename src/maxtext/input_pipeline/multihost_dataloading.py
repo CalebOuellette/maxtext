@@ -223,6 +223,35 @@ def _form_global_array(path, array: np.ndarray, global_mesh: Mesh) -> jax.Array:
   return jax.make_array_from_single_device_arrays(global_shape, sharding, local_device_buffers)
 
 
+def local_global_rows(global_mesh: Mesh, global_batch_size: int) -> list[int]:
+  """The global batch row each of this host's local batch rows lands on, in local batch order.
+
+  Mirrors how MultiHostDataLoadIterator forms the global array: sharded on PartitionSpec(mesh.axis_names), local
+  row i on global_mesh.local_devices[i // rows_per_device] (_form_global_array); with one process the local batch
+  is the global batch. With per_device_batch_size < 1 the loss keeps only the first global_batch_size_to_train_on
+  rows (pre_train/train.py loss_fn), so a loader uses this to know which of its rows are trained on.
+  """
+  if jax.process_count() == 1:
+    return list(range(global_batch_size))
+  sharding = NamedSharding(global_mesh, PartitionSpec(global_mesh.axis_names))
+  indices = sharding.devices_indices_map((global_batch_size, 1))
+  rows = []
+  for device in global_mesh.local_devices:
+    rows.extend(range(*indices[device][0].indices(global_batch_size)))
+  return rows
+
+
+def real_rows_loaded(global_mesh: Mesh, global_batch_size: int, process_indices) -> int:
+  """Rows of the global batch owned by the processes that load real data."""
+  sharding = NamedSharding(global_mesh, PartitionSpec(global_mesh.axis_names))
+  loading = set(process_indices)
+  total = 0
+  for device, index in sharding.devices_indices_map((global_batch_size, 1)).items():
+    if device.process_index in loading:
+      total += len(range(*index[0].indices(global_batch_size)))
+  return total
+
+
 class MultiHostDataLoadIterator:
   """fold get_next_batch_sharded into a iterator class.
   expansion_factor_for_grain is only used for grain pipeline when having a subset of hosts loading real data.

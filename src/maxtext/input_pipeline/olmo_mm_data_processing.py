@@ -1552,11 +1552,56 @@ class _MultiRankHostLoader:
     return {name: np.concatenate([p[name] for p in parts], axis=0) for name in parts[0]}
 
 
+class _TrainedRowsHostLoader:
+  """A host's local batch with only its trained rows real: local row i is row take[i] of the inner loader's batch,
+  or zeros where take[i] < 0 (a row past the loss's cutoff, sliced off in loss_fn). The inner loader builds just
+  the trained rows, so no data stream advances for a row that never reaches the loss."""
+
+  def __init__(self, inner, take):
+    self._inner = inner
+    self._take = np.asarray(take, dtype=np.int64)
+    self._real = self._take >= 0
+
+  def __iter__(self):
+    return self
+
+  def __next__(self) -> dict[str, np.ndarray]:
+    batch = next(self._inner)
+    out = {}
+    for name, arr in batch.items():
+      arr = np.asarray(arr)
+      full = np.zeros((len(self._take),) + arr.shape[1:], dtype=arr.dtype)
+      full[self._real] = arr[self._take[self._real]]
+      out[name] = full
+    return out
+
+
+def plan_trained_rows(global_rows, cutoff: int, loader_world: int):
+  """For a host whose local rows land on `global_rows` of a batch the loss cuts at `cutoff` rows: the loader ranks
+  it runs, the rows a rank packs, and for each local row its index in those ranks' concatenated batch (-1: padding).
+
+  Global row g is row g % k of loader rank g // k, k = cutoff / loader_world: the trained batch is the batch a
+  `loader_world`-rank run draws, in its row order, whichever hosts the mesh puts the trained rows on.
+  """
+  if loader_world <= 0 or cutoff % loader_world != 0:
+    raise ValueError(
+        f"OLMO_MM_LOADER_WORLD={loader_world} must divide the {cutoff} rows the loss trains on (unset: one rank a row)."
+    )
+  rows_per_rank = cutoff // loader_world
+  ranks = sorted({g // rows_per_rank for g in global_rows if g < cutoff})
+  position = {rank: j for j, rank in enumerate(ranks)}
+  take = [
+      position[g // rows_per_rank] * rows_per_rank + g % rows_per_rank if g < cutoff else -1 for g in global_rows
+  ]
+  return ranks, rows_per_rank, take
+
+
 def _make_mm_loader_for_host(
     config,
     *,
     process_indices: List[int],
     is_eval: bool = False,
+    global_mesh=None,
 ):
   this_proc = jax.process_index()
   shard_index = process_indices.index(this_proc)
@@ -1607,7 +1652,26 @@ def _make_mm_loader_for_host(
   row_slice = None
   host_ranks = None
   loader_world = int(os.environ.get("OLMO_MM_LOADER_WORLD", "0") or 0)
-  if loader_world > 0 and loader_world != shard_count:
+  # per_device_batch_size < 1: every device loads a row and the loss keeps the first `cutoff`. A loading host can
+  # own rows on both sides of the cutoff; build only its trained rows (the others are zeros), with the loader ranks
+  # laid out over the trained rows. Before this the host filled all its rows from the stream and the loss dropped
+  # some (allenai/oe-planning#144: 32 hosts x 4 ranks = 128 rows built, 96 trained).
+  take = None
+  cutoff = config.global_batch_size_to_eval_on if is_eval else config.global_batch_size_to_train_on
+  if cutoff < global_load:
+    if global_mesh is None:
+      raise ValueError("olmo_mm with per_device_batch_size < 1 needs the mesh to find the rows the loss trains on.")
+    global_rows = multihost_dataloading.local_global_rows(global_mesh, global_load)
+    if len(global_rows) != per_host_batch:
+      raise ValueError(f"host owns {len(global_rows)} rows of the global batch, expected {per_host_batch}")
+    host_ranks, rows_per_rank, take = plan_trained_rows(global_rows, cutoff, loader_world or cutoff)
+    shard_count, per_host_batch = loader_world or cutoff, rows_per_rank
+    max_logging.log(
+        f"OLMo MM trained rows: host shard {shard_index}/{len(process_indices)} builds "
+        f"{sum(t >= 0 for t in take)} of its {len(take)} rows (the loss drops the others), global rows "
+        f"{[g for g in global_rows if g < cutoff]}, loader ranks {host_ranks} of {shard_count}, {rows_per_rank} rows a rank."
+    )
+  elif loader_world > 0 and loader_world != shard_count:
     if shard_count % loader_world == 0:
       hosts_per_rank = shard_count // loader_world
       row_start = (shard_index % hosts_per_rank) * per_host_batch
@@ -1716,7 +1780,7 @@ def _make_mm_loader_for_host(
         f"OLMo MM producer process: ranks {ranks} of {shard_count}, {spec['live_kwargs']['num_workers']} process "
         f"workers a rank, {spec['ahead']} batches ahead in {spec['out_dir']}"
     )
-    return _ProducerNpzHostLoader(
+    loader = _ProducerNpzHostLoader(
         spec=spec,
         per_host_batch=len(ranks) * per_host_batch,
         max_crops_per_seq=n_crops,
@@ -1724,14 +1788,16 @@ def _make_mm_loader_for_host(
         dtype_mm=config.dtype_mm,
         use_loss_weights=use_loss_weights,
     )
-  if host_ranks is None:
-    return build_live(shard_index)
-  return _MultiRankHostLoader([build_live(rank) for rank in host_ranks])
+  elif host_ranks is None:
+    loader = build_live(shard_index)
+  else:
+    loader = _MultiRankHostLoader([build_live(rank) for rank in host_ranks])
+  return loader if take is None else _TrainedRowsHostLoader(loader, take)
 
 
 def make_olmo_mm_train_iterator(config, global_mesh, process_indices):
   """Train iterator for ``dataset_type=olmo_mm``."""
-  loader = _make_mm_loader_for_host(config, process_indices=process_indices, is_eval=False)
+  loader = _make_mm_loader_for_host(config, process_indices=process_indices, is_eval=False, global_mesh=global_mesh)
   return multihost_dataloading.MultiHostDataLoadIterator(
       loader,
       global_mesh,
@@ -1742,7 +1808,7 @@ def make_olmo_mm_train_iterator(config, global_mesh, process_indices):
 
 def make_olmo_mm_eval_iterator(config, global_mesh, process_indices):
   """Eval iterator for ``dataset_type=olmo_mm``."""
-  loader = _make_mm_loader_for_host(config, process_indices=process_indices, is_eval=True)
+  loader = _make_mm_loader_for_host(config, process_indices=process_indices, is_eval=True, global_mesh=global_mesh)
   return multihost_dataloading.MultiHostDataLoadIterator(
       loader,
       global_mesh,
